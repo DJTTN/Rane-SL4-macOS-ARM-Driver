@@ -1,0 +1,514 @@
+diff --git a/docs/SL4-AUDIO-ENGINE.md b/docs/SL4-AUDIO-ENGINE.md
+index 4bd1f501eb6c5cc59be206a282f1b60789eec85b..c21daf72c3cf139e2ee4f4853af168a986caed70 100644
+--- a/docs/SL4-AUDIO-ENGINE.md
++++ b/docs/SL4-AUDIO-ENGINE.md
+@@ -644,6 +644,18 @@ firmware or Rane's SL 4 binaries) had, among the SL 2 catalogue's bugs, the foll
+     - Test: `make faulttest`: the HAL reads 1.5 ms, the box opens on USB 2, and the HAL then reads 6 ms; with a stream running
+       at the open, it reads 6 ms a second after the stream stops. Each fails on the code before.
+ 
++### HID open can look complete after a refusal
++
++A missing buffer could leave both pipe pointers set. A retry could then report readiness without a reader. Check configuration and endpoint results, require an accepted first read and release partial state on the USB queue. Test with ordinary refusals in tools/test-usb-faults.m. Change: “Roll back incomplete HID opens on ordinary USB failures”.
++
++### Direction of a refused streaming setting
++
++A failed alternate setting could be obscured by a later pipe lookup. Check playback and capture separately before opening each pipe. Release both audio interfaces on refusal. Test both ordinary refusals and reuse of HID in tools/test-usb-faults.m. Change: “Check playback and capture setting selection separately”.
++
++### Unidentified service in the HAL list
++
++A readable unknown mode or missing bcdDevice could look like audio at attach while find_sl4_service would never open it. Retry only unreadable properties twice on the hot-plug queue. Keep the running and updater modes distinct. After three failures a new service needs another notification. Test with check_mode in tools/test-usb-faults.m. Change: “Classify USB modes consistently and bound property retries”.
++
+ ## Testing
+ 
+ As the SL 2's (`docs/SL2-AUDIO-ENGINE.md` there, "Testing"), with `tools/hwtest.sh` for the SL 4: the
+diff --git a/plugin/SL4Device.m b/plugin/SL4Device.m
+index 8866255086b2a17b56217ae1f54a6f65b7093b08..dd052117531670114351f949e613cac451a3bd6b 100644
+--- a/plugin/SL4Device.m
++++ b/plugin/SL4Device.m
+@@ -35,6 +35,7 @@
+ #import <IOUSBHost/IOUSBHost.h>
+ #include <mach/mach_time.h>
+ #include <pthread.h>
++#include <unistd.h>
+ #include <os/log.h>
+ #include <os/lock.h>
+ #include "SL4Status.h"
+@@ -593,7 +594,7 @@ static bool reply_refused(uint8_t op) { return op >= 0xFD; }
+ /* Keep one read queued on the HID IN pipe (runs on g_q). Each report is either the reply hid_cmd
+    is waiting for, or an unsolicited report from the box,
+    which updates the status and is queued for clients. */
+-static void hid_read(void);
++static bool hid_read(bool opening);
+ static IOReturn g_hid_read_err;   /* the last HID read error logged, so a repeating one logs once (logging only) */
+ /* The report types of the box's own reports the driver doesn't know, seen since the HID pipe opened: each
+    is logged once (docs/OPEN-QUESTIONS.md, BOX-02). Set in hid_read's completions; cleared by usb_open_hid
+@@ -604,14 +605,15 @@ static uint32_t g_unknown_notes[8];
+ /* Queue the next read after ms, if the pipe is still the one it was for (not closed or replaced). */
+ static void hid_read_later(IOUSBHostPipe *pipe, int ms) {
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC), g_q, ^{
+-        if (g_hpipe_in == pipe) hid_read();
++        if (g_hpipe_in == pipe) hid_read(false);
+     });
+ }
+-static void hid_read(void) {
+-    if (!g_hpipe_in || !g_hbuf_in) return;
++static bool hid_read(bool opening) {
++    if (!g_hpipe_in || !g_hbuf_in) return false;
+     IOUSBHostPipe *pipe = g_hpipe_in;
+     NSError *e = nil;
+     BOOL queued = [pipe enqueueIORequestWithData:g_hbuf_in completionTimeout:0 error:&e completionHandler:^(IOReturn s, NSUInteger n) {
++        if (g_hpipe_in != pipe) return;   /* a completion from an abandoned connection */
+         if (s == kIOReturnSuccess && n > 0) {
+             /* The report's command byte [0] and its tag [1..4]. */
+             const uint8_t *b = g_hbuf_in.bytes;
+@@ -682,19 +684,25 @@ static void hid_read(void) {
+            an error, clear the endpoint's halt and wait a little first, so a pipe that keeps failing
+            doesn't spin on g_q, which also runs the audio completions. */
+         if (s == kIOReturnAborted || g_hpipe_in != pipe) return;
+-        if (s == kIOReturnSuccess) { g_hid_read_err = kIOReturnSuccess; hid_read(); return; }
++        if (s == kIOReturnSuccess) { g_hid_read_err = kIOReturnSuccess; hid_read(false); return; }
+         if (s != g_hid_read_err) LOG("HID read failed (0x%x): clearing the endpoint and reading again", s);
+         g_hid_read_err = s;
+         [pipe clearStallWithError:nil];
+         hid_read_later(pipe, 10);
+     }];
+-    /* Not queued: try again shortly, rather than leave the box's replies and reports unread. */
++    /* An opening read must be accepted before publishing a connection. Subsequent refusals
++       keep the existing pipe and its delayed retry. */
++    if (!queued && opening) {
++        LOG("HID initial read refused (%{private}@)", e.localizedFailureReason ?: e.localizedDescription);
++        return false;
++    }
+     if (!queued) {
+         if (g_hid_read_err != kIOReturnNotReady)
+             LOG("HID read could not be queued (%{public}@): trying again", e.localizedDescription);
+         g_hid_read_err = kIOReturnNotReady;   /* marks "not queued", so a lasting refusal logs once */
+         hid_read_later(pipe, 100);
+     }
++    return queued;
+ }
+ 
+ /* Send a command and wait up to 150 ms for its reply (the box's main processor takes a few ms per
+@@ -2144,12 +2152,31 @@ static void cap_submit(int idx, uint32_t gen) {
+ /* bcdDevice of a USB device service, or -1 if unreadable: BCD_AUDIO (running firmware) vs
+    BCD_UPDATER (the box's firmware updater, no audio). */
+ static int svc_bcd(io_service_t svc) {
+-    CFNumberRef n = IORegistryEntryCreateCFProperty(svc, CFSTR("bcdDevice"), kCFAllocatorDefault, 0);
++    CFTypeRef n = IORegistryEntryCreateCFProperty(svc, CFSTR("bcdDevice"), kCFAllocatorDefault, 0);
+     if (!n) return -1;
+     int v = -1;
+-    CFNumberGetValue(n, kCFNumberIntType, &v);
++    bool valid = CFGetTypeID(n) == CFNumberGetTypeID() &&
++                 CFNumberGetValue((CFNumberRef)n, kCFNumberIntType, &v);
+     CFRelease(n);
+-    return v;
++    return valid && v >= 0 && v <= 0xffff ? v : -1;
++}
++
++/* Only on the serial hot-plug queue, never under the audio lock. A property's publication
++   can lag the notification. A readable, unfamiliar value is final. */
++static int usb_probe_mode(io_service_t service, int (*read_bcd)(io_service_t)) {
++    for (int attempt = 0; attempt < 3; attempt++) {
++        if (attempt) usleep(5000);
++        int bcd = read_bcd(service);
++        if (bcd >= 0) return bcd;
++    }
++    return -1;
++}
++
++static void usb_note_mode(int bcd, bool *audio, bool *bootloader) {
++    if (bcd == BCD_AUDIO) *audio = true;
++    else if (bcd == BCD_UPDATER) *bootloader = true;
++    else if (bcd < 0) LOG("SL 4 bcdDevice unreadable after three attempts");
++    else LOG("Ignoring unknown SL 4 bcdDevice 0x%04x", (unsigned)bcd);
+ }
+ 
+ /* USB hubs between the box and the Mac: the USB devices among the box's ancestors (each hub is one;
+@@ -2250,9 +2277,23 @@ static IOUSBHostInterface *usb_open_interface(int ifnum, bool *there, NSString *
+    until then (*routed says whether it was sent here). */
+ static uint64_t g_box_arrived;   /* host time the box last appeared (on_usb_added) */
+ static uint64_t g_box_routed;    /* host time its routing was sent at open */
+-static bool usb_open_hid_do(bool idle_routing, bool *routed) {
++/* A normal IOUSBHost refusal leaves the connection unready. Do not reuse an NSError
++   from an earlier operation or include a device path in diagnostics. */
++static bool usb_configure(unsigned value) {
++    NSError *err = nil;
++    if ([g_dev configureWithValue:value matchInterfaces:NO error:&err]) return true;
++    LOG("USB configuration %u refused (%{private}@)", value, err.localizedFailureReason ?: err.localizedDescription);
++    return false;
++}
++
++static bool usb_reclaim(void) {
++    return usb_configure(0) && usb_configure(1);
++}
++
++static bool usb_open_hid_do(bool idle_routing, bool *routed, bool *waiting) {
+     if (routed) *routed = false;
+-    if (g_dev && g_hid && g_hpipe_in && g_hpipe_out) return true;
++    if (g_dev && g_hid && g_hpipe_in && g_hpipe_out && g_hbuf_in && g_hbuf_out &&
++        atomic_load(&g_hw_connected)) return true;
+     NSError *e = nil;
+     /* The USB queue and hid_cmd's reply semaphore, created once and kept. */
+     if (!g_q) g_q = usb_queue_create();
+@@ -2281,7 +2322,7 @@ static bool usb_open_hid_do(bool idle_routing, bool *routed) {
+        interface is HID-class, so macOS's HID driver would take it otherwise, whenever it got there
+        before the driver (after a userspace reboot with the box attached, matching runs again before
+        coreaudiod is back). */
+-    if (!g_dev.configurationDescriptor) [g_dev configureWithValue:1 matchInterfaces:NO error:&e];
++    if (!g_dev.configurationDescriptor && !usb_configure(1)) return false;
+ 
+     /* The HID interface. If another driver holds it (the box was configured with its interfaces
+        offered for matching, as when the box was configured by something else), set the configuration
+@@ -2295,35 +2336,44 @@ static bool usb_open_hid_do(bool idle_routing, bool *routed) {
+             g_hid_reconfigured = true;
+             LOG("The SL 4's HID interface is held by %{public}@ (%{public}@): setting the box's configuration again",
+                 holder, e.localizedFailureReason ?: e.localizedDescription);
+-            [g_dev configureWithValue:0 matchInterfaces:NO error:&e];
+-            [g_dev configureWithValue:1 matchInterfaces:NO error:&e];
++            if (!usb_reclaim()) return false;
+             g_hid = usb_open_interface(IF_HID, &there, &holder, &e);
+         }
+         if (!g_hid && there)
+             LOG("Could not open the SL 4's HID interface: %{public}@", e.localizedFailureReason ?: e.localizedDescription);
+-        if (!g_hid) return false;
++        /* Interfaces can appear after configuration. Retain this configured device and its
++           one-reclaim flag while awaiting the interface; there are no pipes to unwind yet. */
++        if (!g_hid) { *waiting = true; return false; }
+     }
+ 
+     /* Its pipes; start reading the box's reports and replies, then read its status. */
+     g_hpipe_out = [g_hid copyPipeWithAddress:EP_HID_OUT error:&e];
++    if (!g_hpipe_out) { LOG("HID OUT pipe missing"); return false; }
+     g_hpipe_in  = [g_hid copyPipeWithAddress:EP_HID_IN error:&e];
+-    if (!g_hpipe_out || !g_hpipe_in) return false;
++    if (!g_hpipe_in) { LOG("HID IN pipe missing"); return false; }
+     /* Clear both endpoints' halt, which resets their data toggles at both ends. Another host-side
+        client (macOS's HID driver, which may have held the interface) can leave the box's toggle at
+        DATA1 against a new pipe's DATA0: the box then takes every command for a repeat, acknowledges
+        and drops it, and never replies. */
+-    [g_hpipe_out clearStallWithError:nil];
+-    [g_hpipe_in clearStallWithError:nil];
++    if (![g_hpipe_out clearStallWithError:&e]) {
++        LOG("HID OUT clear failed (%{private}@)", e.localizedFailureReason ?: e.localizedDescription);
++        return false;
++    }
++    if (![g_hpipe_in clearStallWithError:&e]) {
++        LOG("HID IN clear failed (%{private}@)", e.localizedFailureReason ?: e.localizedDescription);
++        return false;
++    }
+     /* Their buffers, then the read kept queued. */
+     g_hbuf_in  = [g_hid ioDataWithCapacity:HID_REPORT_LEN error:&e];
++    if (!g_hbuf_in) { LOG("HID IN buffer allocation failed"); return false; }
+     NSMutableData *out = [g_hid ioDataWithCapacity:HID_REPORT_LEN error:&e];
+-    if (!g_hbuf_in || !out) { LOG("HID: buffer allocation failed: %{public}@", e); return false; }
++    if (!out) { LOG("HID OUT buffer allocation failed"); return false; }
+     pthread_mutex_lock(&g_hout_mtx);
+     g_hbuf_out = out;
+     pthread_mutex_unlock(&g_hout_mtx);
+     memset(g_unknown_reports, 0, sizeof g_unknown_reports);   /* no read is queued on the new pipe yet */
+     memset(g_unknown_notes, 0, sizeof g_unknown_notes);
+-    hid_read();
++    if (!hid_read(true)) return false;
+     if (idle_routing) {
+         set_idle_routing();
+         g_box_routed = mach_absolute_time();
+@@ -2352,9 +2402,16 @@ static bool usb_guard(const char *what, dispatch_block_t work) {
+ }
+ static void usb_fault(void);
+ 
++static void usb_release_hid(void);
+ static bool usb_open_hid(bool idle_routing, bool *routed) {
+     __block bool ok = false;
+-    if (usb_guard("opening the box", ^{ ok = usb_open_hid_do(idle_routing, routed); })) return ok;
++    /* Roll back a partial open on the USB queue before the next connection attempt.
++       The exception path also handles an exception during rollback. */
++    if (usb_guard("opening the box", ^{
++        bool waiting = false;
++        ok = usb_open_hid_do(idle_routing, routed, &waiting);
++        if (!ok && !waiting && g_dev) usb_release_hid();
++    })) return ok;
+     usb_fault();
+     return false;
+ }
+@@ -2495,9 +2552,17 @@ static bool usb_open_all_do(void) {
+     ST_LOCK(); uint32_t box_rate = g_st.box_rate; ST_UNLOCK();
+     if (box_rate && box_rate != (uint32_t)g_sr)
+         LOG("Streaming at %.0f Hz while the box runs at %u Hz: the device is switching to the box's rate", g_sr, box_rate);
+-    [g_play selectAlternateSetting:1 error:&e];
++    if (![g_play selectAlternateSetting:1 error:&e]) {
++        LOG("Playback alternate setting 1 refused (%{private}@)", e.localizedFailureReason ?: e.localizedDescription);
++        usb_release_audio();
++        return false;
++    }
+     g_ppipe = copy_isoch_pipe(g_play, kIOUSBEndpointDirectionOut, EP_PLAY, 0x02);
+-    [g_cap selectAlternateSetting:1 error:&e];
++    if (![g_cap selectAlternateSetting:1 error:&e]) {
++        LOG("Capture alternate setting 1 refused (%{private}@)", e.localizedFailureReason ?: e.localizedDescription);
++        usb_release_audio();
++        return false;
++    }
+     g_cpipe = copy_isoch_pipe(g_cap, kIOUSBEndpointDirectionIn, EP_CAP, 0x86);
+     if (!g_ppipe || !g_cpipe) {
+         LOG("Failed to open Isoch pipes");
+@@ -2693,7 +2758,7 @@ static bool device_published(void) {
+ }
+ 
+ /* Which boxes are attached now: running firmware and/or firmware updater. */
+-static void scan_attached(bool *audio, bool *bootloader) {
++static void scan_attached(bool *audio, bool *bootloader, io_service_t open_svc) {
+     *audio = *bootloader = false;
+     /* Every USB device with the SL 4's vendor and product IDs. */
+     CFMutableDictionaryRef m = IOServiceMatching(kIOUSBHostDeviceClassName);
+@@ -2709,8 +2774,11 @@ static void scan_attached(bool *audio, bool *bootloader) {
+     /* Tell them apart by bcdDevice. */
+     io_service_t s;
+     while ((s = IOIteratorNext(it))) {
+-        if (svc_bcd(s) == BCD_UPDATER) *bootloader = true;
+-        else                           *audio = true;
++        int bcd = usb_probe_mode(s, svc_bcd);
++        /* Removing a second service need not close an already identified, still-listed box
++           just because its property is temporarily missing. Never infer a new audio device. */
++        if (bcd < 0 && open_svc && IOObjectIsEqualTo(s, open_svc)) *audio = true;
++        else usb_note_mode(bcd, audio, bootloader);
+         IOObjectRelease(s);
+     }
+     IOObjectRelease(it);
+@@ -2937,8 +3005,7 @@ static void on_usb_added(void *refcon, io_iterator_t iter) {
+     io_service_t s;
+     bool audio = false, bootloader = false;
+     while ((s = IOIteratorNext(iter))) {
+-        if (svc_bcd(s) == BCD_UPDATER) bootloader = true;
+-        else                           audio = true;
++        usb_note_mode(usb_probe_mode(s, svc_bcd), &audio, &bootloader);
+         IOObjectRelease(s);
+     }
+     if (!audio && !bootloader) return;
+@@ -2984,11 +3051,11 @@ static void on_usb_removed(void *refcon, io_iterator_t iter) {
+         IOObjectRelease(s);
+         removed = true;
+     }
+-    if (open_svc) IOObjectRelease(open_svc);
+-    if (!removed) return;
++    if (!removed) { if (open_svc) IOObjectRelease(open_svc); return; }
+     /* The removed service can no longer be asked what it was: see what is still attached. */
+     bool audio, bootloader;
+-    scan_attached(&audio, &bootloader);
++    scan_attached(&audio, &bootloader, ours ? IO_OBJECT_NULL : open_svc);
++    if (open_svc) IOObjectRelease(open_svc);
+     bool was_published = device_published();
+ 
+     /* The box with firmware is gone, or the device the driver has open is (a box that restarted, whose
+diff --git a/tools/kit/kittest.sh b/tools/kit/kittest.sh
+index a1114ce928e9003508c79c77e3e08f85c9c08231..89b4311d9115abb31df253b5e914af6bfd6ebdbd 100755
+--- a/tools/kit/kittest.sh
++++ b/tools/kit/kittest.sh
+@@ -71,7 +71,7 @@ kit_step() {
+       wait_until() { shift; "$@"; }; not_running() { ! running; }; running() { [ "$RUNNING" = 1 ]; }; sleep() { :; }
+       WAIT_S=3; OPENED=$1; export OPENED; serato_step )
+ }
+-block "$KIT" | grep -q '^serato_more() {'; ok $? "kit: the device block has serato_more"
++block "$KIT" | grep '^serato_more() {' >/dev/null; ok $? "kit: the device block has serato_more"
+ [ "$(grep -c '; else serato_step; fi$' "$KIT")" = 1 ]; ok $? "kit: the body runs serato_step once"
+ # What validate leaves out when it opens the kit (left_out, from the kit's leave-out file): nothing without one.
+ leaves() { ( HERE=$D; printf '%s' "$1" > "$D/leave-out"; [ -n "$1" ] || rm -f "$D/leave-out"
+@@ -103,9 +103,35 @@ out=$(kit_asks "rel thru" y no)
+ [ "$(echo "$out" | grep -c '^ASK')" = 2 ] && echo "$out" | grep -q '^ASK guided.serato.play | Play any track through the '"$DEV"' for about a minute' &&
+     echo "$out" | grep -qF 'RECORD DONE guided.serato SERATO-01 | decks at launch: rel thru; driver: Streaming started;; a track, 0 s: clean: yes; capture gaps: Capture: 12 ms not captured;'
+ ok $? "kit: in Serato, what the decks show, then a track, in one record with the driver's gaps"
+-kit_asks "" n yes "the switch held" | grep -q '^ASK guided.serato.play | Play any track on a deck in INT' &&
++kit_asks "" n yes "the switch held" | grep '^ASK guided.serato.play | Play any track on a deck in INT' >/dev/null &&
+     kit_asks "" n yes "the switch held" | grep -q '^RECORD DONE .*decks at launch: no answer; .*clean: no; .*; the switch held$'
+ ok $? "kit: with the loopback in, a deck in INT; what the box adds ends the record"
++# Use the SL 4 question and answer parser with stdin fixtures. An empty response cannot
++# imply playback stopped. An affirmative answer must still reach the switch step.
++rate_fixture() (
++    # Keep shell braces out of nested sed quoting on macOS Bash 3.2.
++    for f in serato_more ask; do
++        body=$(awk -v header="$f() {" '
++            $0 == header { copying = 1 }
++            copying { print }
++            copying && $0 == "}" { complete = 1; exit }
++            END { if (!complete) exit 1 }
++        ' "$KIT") || exit 1
++        eval "$body" || exit 1
++    done
++    WAIT_S=1; MORE=; act() { :; }; responded() { :; }; left_out() { return 1; }
++    now() { echo 0; }; box_rate() { echo 48000; }; wait_until() { return 1; }
++    serato_more
++    echo "$MORE"
++)
++for answer in "" invalid; do
++    [ "$(printf 'int int\n%s\n' "$answer" | rate_fixture)" = "Decks 3 and 4 at launch: int int; SAMPLE RATE: no answer" ]
++    ok $? "rate: blank or invalid answer is unknown"
++done
++[ "$(printf 'int int\n' | rate_fixture)" = "Decks 3 and 4 at launch: int int; SAMPLE RATE: no answer" ]; ok $? "rate: EOF is unknown"
++printf 'int int\nn\n' | rate_fixture | grep -q 'SAMPLE RATE: no track playing$'; ok $? "rate: explicit no"
++printf 'int int\ny\n' | rate_fixture | grep -q "switch didn't move"; ok $? "rate: yes reaches switch"
++
+ kit_asks "" "" no | grep -q '^RECORD SKIP guided.serato SERATO-01 | no answer'; ok $? "kit: nothing answered: SKIP"
+ mv "$A/_Serato DJ Pro 2.5.5.app" "$D/"; mv "$F/Downloads/Serato copy.app" "$D/"
+ out=$(kit_step "")
+diff --git a/tools/kit/sl4kit.sh b/tools/kit/sl4kit.sh
+index e59424c14ec5ecc8f16ae0a7b1fa770e39a87920..69b57e41477bbb1b96c6ce7576c379332c80f353 100755
+--- a/tools/kit/sl4kit.sh
++++ b/tools/kit/sl4kit.sh
+@@ -117,7 +117,11 @@ serato_more() {
+         ask guided.serato.rate "Keep a track playing through the SL 4. Is it playing? Type y or n." \
+             "Deja sonando una pista por la SL 4. ¿Está sonando? Escribe s o n."
+     fi
+-    [ "$ANSWER" = yes ] || { MORE="${MORE:+$MORE; }SAMPLE RATE: no track playing"; return; }
++    case "$ANSWER" in
++        yes) ;;
++        no) MORE="${MORE:+$MORE; }SAMPLE RATE: no track playing"; return ;;
++        *) MORE="${MORE:+$MORE; }SAMPLE RATE: no answer"; return ;;
++    esac
+     r0=$(box_rate); t0=$(now)
+     act guided.serato.flip "$WAIT_S" change "Move the SAMPLE RATE switch, on the back of the SL 4, to the other side." \
+         "Mueve el interruptor SAMPLE RATE, en la parte trasera de la SL 4, al otro lado."
+diff --git a/tools/test-usb-faults.m b/tools/test-usb-faults.m
+index be1c16411c2b2a5cf509e3979f5ab626651638a8..66c50a7413b150230a5c10bc140b557454c692b0 100644
+--- a/tools/test-usb-faults.m
++++ b/tools/test-usb-faults.m
+@@ -24,9 +24,12 @@ static io_service_t next_service(io_iterator_t i) { return services > 0 ? servic
+ 
+ typedef void (^Done)(IOReturn, NSUInteger);
+ static const char *throw_at = "";   // the method that throws
++static const char *refuse_at = "";
++static int refuse_n, refuse_seen;
+ static int thrown;                  // how often it did
+ static bool frames_stuck;           // the frame number never changes
+ static int thru_sent;               // thru commands sent to the box
++static int alt_fail_n, alt_seen;
+ static uint64_t seed_at_start;      // the timeline's number for the HAL as a stream's interfaces were last claimed
+ static Done pending;                // the driver's queued read on the box's report pipe
+ static NSMutableData *pending_buf;
+@@ -39,11 +42,19 @@ static void maybe_throw(SEL s) {
+     @throw [NSException exceptionWithName:NSInvalidArgumentException reason:@"unrecognized selector (the test's)" userInfo:nil];
+ }
+ 
++// Fail one particular call without raising an exception.
++static bool refuse(SEL sel) {
++    return !strcmp(sel_getName(sel), refuse_at) && ++refuse_seen == refuse_n;
++}
++static void arm_refusal(const char *method, int nth) {
++    refuse_at = method; refuse_n = nth; refuse_seen = 0;
++}
+ @interface Standin : NSObject
+ @end
+ @implementation Standin
+ - (BOOL)enqueueIORequestWithData:(NSMutableData *)b completionTimeout:(NSTimeInterval)t error:(NSError **)e completionHandler:(Done)h {
+     maybe_throw(_cmd);
++    if (refuse(_cmd)) return NO;
+     pending_buf = b; pending = h; pending_pipe = self;   // the driver's read for the box's reports and replies
+     return YES;
+ }
+@@ -66,12 +77,12 @@ static void maybe_throw(SEL s) {
+     });
+     return YES;
+ }
+-- (BOOL)clearStallWithError:(NSError **)e { maybe_throw(_cmd); return YES; }
++- (BOOL)clearStallWithError:(NSError **)e { maybe_throw(_cmd); return !refuse(_cmd); }
+ - (BOOL)abortWithError:(NSError **)e { maybe_throw(_cmd); if (pending_pipe == self) pending = nil; return YES; }
+-- (BOOL)selectAlternateSetting:(NSUInteger)a error:(NSError **)e { maybe_throw(_cmd); if (a) seed_at_start = atomic_load(&g_zts_seed); return YES; }
++- (BOOL)selectAlternateSetting:(NSUInteger)a error:(NSError **)e { maybe_throw(_cmd); if (a && alt_fail_n && ++alt_seen == alt_fail_n) return NO; if (a) seed_at_start = atomic_load(&g_zts_seed); return YES; }
+ - (void)destroy { maybe_throw(_cmd); }
+-- (id)copyPipeWithAddress:(NSUInteger)a error:(NSError **)e { maybe_throw(_cmd); return [Standin new]; }
+-- (NSMutableData *)ioDataWithCapacity:(NSUInteger)n error:(NSError **)e { maybe_throw(_cmd); return [NSMutableData dataWithLength:n]; }
++- (id)copyPipeWithAddress:(NSUInteger)a error:(NSError **)e { maybe_throw(_cmd); if (refuse(_cmd)) return nil; return [Standin new]; }
++- (NSMutableData *)ioDataWithCapacity:(NSUInteger)n error:(NSError **)e { maybe_throw(_cmd); if (refuse(_cmd)) return nil; return [NSMutableData dataWithLength:n]; }
+ - (uint64_t)frameNumberWithTime:(uint64_t *)t {
+     maybe_throw(_cmd);
+     uint64_t now = mach_absolute_time();
+@@ -81,7 +92,7 @@ static void maybe_throw(SEL s) {
+ - (io_service_t)ioService { return IO_OBJECT_NULL; }
+ - (const void *)interfaceDescriptor { return NULL; }
+ - (const void *)configurationDescriptor { return NULL; }
+-- (BOOL)configureWithValue:(NSUInteger)v matchInterfaces:(BOOL)m error:(NSError **)e { maybe_throw(_cmd); return YES; }
++- (BOOL)configureWithValue:(NSUInteger)v matchInterfaces:(BOOL)m error:(NSError **)e { maybe_throw(_cmd); return !refuse(_cmd); }
+ - (id)forwardingTargetForSelector:(SEL)s { printf("FAIL: the stand-in has no %s\n", sel_getName(s)); exit(1); }
+ @end
+ 
+@@ -136,6 +147,20 @@ static void unplug(void) {
+     on_usb_removed(NULL, 0);
+     atomic_store(&g_box_present, true);
+ }
++static int bcd_answers[3], bcd_count;
++static int read_fake_bcd(io_service_t service) {
++    (void)service;
++    return bcd_count < 3 ? bcd_answers[bcd_count++] : -1;
++}
++static void check_mode(int first, int second, int third, int reads, bool audio, bool updater) {
++    bcd_answers[0] = first; bcd_answers[1] = second; bcd_answers[2] = third;
++    bcd_count = 0;
++    bool a = false, b = false;
++    int mode = usb_probe_mode(IO_OBJECT_NULL, read_fake_bcd);
++    usb_note_mode(mode, &a, &b);
++    check(bcd_count == reads && a == audio && b == updater, "bounded bcdDevice probe", "");
++}
++
+ static bool stream_runs(void) {
+     throw_at = "";
+     plug_in();
+@@ -146,10 +171,62 @@ static bool stream_runs(void) {
+ int main(void) { @autoreleasepool {
+     setvbuf(stdout, NULL, _IOLBF, 0);
+     mach_timebase_info(&g_tb);   /* as SL4_Initialize does */
++    check_mode(BCD_AUDIO, 0, 0, 1, true, false);
++    check_mode(BCD_UPDATER, 0, 0, 1, false, true);
++    check_mode(0x1234, BCD_AUDIO, 0, 1, false, false);
++    check_mode(-1, BCD_AUDIO, 0, 2, true, false);
++    check_mode(-1, -1, BCD_UPDATER, 3, false, true);
++    check_mode(-1, -1, -1, 3, false, false);
+     frame_zero = mach_absolute_time();
+     g_hotplug_q = dispatch_queue_create("test.hotplug", DISPATCH_QUEUE_SERIAL);
++    g_log = OS_LOG_DEFAULT;
++    // Reclaim in order, stopping on either configuration refusal.
++    for (int nth = 1; nth <= 2; nth++) {
++        g_dev = (id)[Standin new];
++        arm_refusal("configureWithValue:matchInterfaces:error:", nth);
++        check(!usb_reclaim() && refuse_seen == nth, "reclaim stops at refused configuration", nth == 1 ? "0" : "1");
++        arm_refusal("", 0);
++        check(usb_reclaim(), "reclaim retries both configurations", "");
++        g_dev = nil;
++    }
++    // Open, fail normally, inspect rollback, then re-open without resetting any HID buffers.
++    const char *hid_calls[] = { "configureWithValue:matchInterfaces:error:", "copyPipeWithAddress:error:",
++        "clearStallWithError:", "ioDataWithCapacity:error:", "enqueueIORequestWithData:completionTimeout:error:completionHandler:" };
++    for (int i = 0; i < 5; i++) for (int nth = 1; nth <= (i == 0 || i == 4 ? 1 : 2); nth++) {
++        plug_in(); g_play = nil; g_cap = nil;
++        arm_refusal(hid_calls[i], nth);
++        pthread_mutex_lock(&g_mutex);
++        bool failed_open = !usb_ensure_hid();
++        pthread_mutex_unlock(&g_mutex);
++        check(failed_open && refuse_seen == nth && !g_hbuf_in && !g_hbuf_out && !pending &&
++              nothing_held() && all_unlocked(), "ordinary HID failure rolls back", hid_calls[i]);
++        arm_refusal("", 0);
++        g_dev = (id)[Standin new]; g_hid = (id)[Standin new];
++        pthread_mutex_lock(&g_mutex);
++        bool recovered = usb_ensure_hid() && g_hbuf_in && g_hbuf_out && atomic_load(&g_hw_connected);
++        // The reply can signal its waiter just before the next read is queued.
++        if (g_q) dispatch_sync(g_q, ^{});
++        recovered = recovered && pending;
++        usb_close_all();
++        pthread_mutex_unlock(&g_mutex);
++        check(recovered && nothing_held() && all_unlocked(), "HID retry fully ready", hid_calls[i]);
++    }
+     check(stream_runs(), "a stream starts and stops on the stand-in", "");
+ 
++    // An alternate-setting refusal keeps the healthy HID connection and releases both audio interfaces.
++    for (int nth = 1; nth <= 2; nth++) {
++        box_again();
++        alt_seen = 0; alt_fail_n = nth;
++        OSStatus status = SL4_StartIO(NULL, kObjDevice, 7);
++        check(status == kAudioHardwareNotRunningError && alt_seen == nth && !g_io_clients &&
++              !g_ppipe && !g_cpipe && !g_play && !g_cap && !atomic_load(&g_io_running) &&
++              atomic_load(&g_hw_connected) && all_unlocked(), "refused streaming setting", nth == 1 ? "playback" : "capture");
++        alt_fail_n = 0;
++        box_again();
++        check(!SL4_StartIO(NULL, kObjDevice, 7) && !SL4_StopIO(NULL, kObjDevice, 7) &&
++              all_unlocked(), "retry on same HID connection", "");
++    }
++
+     // Starting a stream.
+     const char *start[] = { "clearStallWithError:", "copyPipeWithAddress:error:", "ioDataWithCapacity:error:", "selectAlternateSetting:error:",
+         "frameNumberWithTime:", "enqueueIORequestWithData:completionTimeout:error:completionHandler:",
